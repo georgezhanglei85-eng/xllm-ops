@@ -519,10 +519,10 @@ __aicore__ inline void MC2VecTransposeGate<transposeDataType>::Init(GM_ADDR tran
         tPipe_->InitBuffer(gateF32cBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * FP32_PER_BLOCK * sizeof(float)));
         // Brcb 输出 [64][64] fp32（覆盖整块；v2 的每批预备只用 [16][64]）
         tPipe_->InitBuffer(gateBlkBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * FP32_PER_BLOCK * FP32_PER_BLOCK * sizeof(float)));
-        // 展开缓冲仅通用路径使用，快速路径不占这块 UB
-        if (!fastPath_) {
-            tPipe_->InitBuffer(gateExpBuf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
-        }
+        // 展开缓冲无条件分配：ApplyGateInUb 中 gateExpBuf_.Get 是无条件调用的（快速路径只是
+        // 不使用其结果），对未 InitBuffer 的 TBuf 调 Get 会按未注册的 bufferId 查表，设备上
+        // 是野地址读取（实测 aicore 异常），因此这里不能按 fastPath_ 条件省掉这 16KB。
+        tPipe_->InitBuffer(gateExpBuf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
         tPipe_->InitBuffer(fp32Buf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
     }
 }
