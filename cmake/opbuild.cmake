@@ -185,6 +185,7 @@ function(gen_aclnn_with_opdef)
   set(mc2_op_aclnn_name 
         "all_gather_matmul"
         "all_to_all_all_gather_batch_matmul"
+        "alltoall_gate_matmul"
         "allto_allv_grouped_mat_mul"
         "batch_matmul_reduce_scatter_all_to_all"
         "distribute_barrier"
