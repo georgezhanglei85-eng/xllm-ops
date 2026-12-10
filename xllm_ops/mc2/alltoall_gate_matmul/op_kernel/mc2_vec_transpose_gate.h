@@ -1,11 +1,11 @@
 /**
  * Copyright (c) 2025 Huawei Technologies Co., Ltd.
  *
- * This program is free software, you can use it, redistribute it, and/or modify it under the terms of the
- * CANN Open Software License Agreement Version 2.0 (the "License"). You should have received a copy of the
+ * This program is free software: you can use, redistribute it, and/or modify it under the terms of the
+ * CANN Open Software License Agreement Version 2.0 ("License"). You should have received a copy of the
  * License with this software. If not, see the LICENSE file in the root directory of this software repository.
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, EITHER EXPRESS
- * OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
  * See the License for the specific language governing permissions and limitations under the License.
  */
 
@@ -39,9 +39,26 @@
  *        srcRepStride=0) 把该 block 连续复制 D/8 次，得到与数据逐元素对齐的展开 gate；
  *   4) Cast(data) -> Mul -> Cast 回原类型，原位写回。
  *
- * 搬运与计算重叠：数据队列深度为 2（双缓冲）。每个核把自己要处理的块排成一个序列，循环开始前搬入第 0 块，
- * 之后每轮先发出下一块的数据搬入（MTE2），再计算并搬出当前块，使第 i 块的向量计算与第 i+1 块的搬入并行。
- * 同步只用必要的硬件事件（MTE2->V、V->MTE3、MTE3->V），不再在每一步之间用 PipeBarrier<PIPE_ALL> 停整条流水。
+ * 搬运与计算重叠（v3，本轮在 v2 双缓冲预取之上继续压三类额外开销）：
+ *   a. gate 系数搬运（64 行 × ≤8B 的 stride 小搬运）从“计算到点再搬 + 立即等待”改为随数据预取
+ *      （IssueGateLoad，gateUb 双缓冲按 seq 奇偶交替），使用点的 MTE2_V 等待必然早已完成，
+ *      向量流水不再每块硬停一次；
+ *   b. gate 预备（v2：每批 Duplicate + rows 条 mask≤8 的小 Cast + Brcb）压缩到整块一次
+ *      （PrepareGateBlk）：一条覆盖 [rows,16] 的大 Cast + 一条块压缩 Copy（fp32 第 2r 块 -> 第 r 块，
+ *      步长均非零）+ 一条 Brcb，每块省 ~70 条小指令与多次 PIPE_V 屏障；
+ *   c. CopyOut 之后的 MTE3 排空从“本块内同步等待”改为“延迟一个块再等”：数据队列加深到 3，
+ *      搬入发射挪到迭代末尾，MTE3(seq-1) 的排空被 iter(seq) 的整块向量计算盖住；缓冲在途占用
+ *      恰好 3 块（搬入中 seq+1 / seq+2 + 计算中 seq），MTE2 预取距离与 v2 相同。
+ *
+ * 事件号分配（硬同步标记是“置位 - 等待即消费”的二值事件；不同 HardEvent 类型各自独立编号，
+ * 上游 v2 实现里 EVENT_ID6 就同时用于 V_MTE3 与 MTE3_V）：
+ *   - TQue（深度 3）占用 MTE2_V / V_MTE2 的 0..2；
+ *   - MTE2_V 的 3/4：gate 预取槽标记，按 seq 奇偶交替；
+ *   - MTE3_V 的 5/7：MTE3 排空标记，按 seq 奇偶交替；
+ *   - V_MTE3 的 6/7：CopyOut 前的 V -> MTE3 同步，按 seq 奇偶交替；
+ *   - V_MTE2 的 5：gate 槽被下一个使用者的搬入覆盖前的“V 已读完”保护（见 IssueCopyIn）。
+ *   同一 (类型, ID) 上按奇偶或单调语义保证任意时刻至多一个未决的 Set-Wait 对；若共用一个 ID
+ *   出现 Set-Set-Wait 交错，等待消费的是“某一次”置位而非特定那次，轻则引入假依赖、重则漏事件。
  */
 
 #ifndef MC2_VEC_TRANSPOSE_GATE_H
@@ -52,15 +69,31 @@
 namespace MC2KernelTemplate{
 using namespace AscendC;
 
-// ---- 调试开关（编译期，默认都为 1 = v2 的完整行为）----
-// 置 0 可单独关闭一项改动，用于在设备上分离“快速 Mul”与“双缓冲预取”各自的影响。
-//   GATE_OPT_FAST_MUL  = 0：headDim == 128 也走 v1 的 Copy 展开路径（保留双缓冲）。
-//   GATE_OPT_DBUFFER   = 0：不预取，每块“搬入 -> 等待 -> 计算 -> 搬出”（保留快速 Mul）。
+// ---- 调试开关（编译期，默认都为 1 = v3 的完整行为）----
+// 置 0 可单独关闭一项改动，用于在设备上分离各项优化的影响。
+//   GATE_OPT_FAST_MUL        = 0：headDim == 128 也走 v1 的 Copy 展开路径（保留块级预备与排空延迟）。
+//   GATE_OPT_DBUFFER         = 0：不预取，每块“搬入 -> 等待 -> 计算 -> 搬出”。
+//   GATE_OPT_BLOCK_GATE_PREP = 0：gate 预备退回 v2 的每批 Duplicate + 小 Cast + Brcb。
+//   GATE_OPT_DEFER_DRAIN     = 0：不延迟 MTE3 排空，退回 v2 的深度 2 + 本块内排空 + gate 到点再搬。
+//                               （DEFER_DRAIN 依赖 DBUFFER 的预取结构，两者同时为 1 才生效。）
 #ifndef GATE_OPT_FAST_MUL
 #define GATE_OPT_FAST_MUL 1
 #endif
 #ifndef GATE_OPT_DBUFFER
 #define GATE_OPT_DBUFFER 1
+#endif
+#ifndef GATE_OPT_BLOCK_GATE_PREP
+#define GATE_OPT_BLOCK_GATE_PREP 1
+#endif
+#ifndef GATE_OPT_DEFER_DRAIN
+#define GATE_OPT_DEFER_DRAIN 1
+#endif
+
+// 排空延迟（深度 3 + 迭代末尾发射 + gate 预取）实际生效条件
+#if GATE_OPT_DBUFFER && GATE_OPT_DEFER_DRAIN
+#define GATE_DEFER_ACTIVE 1
+#else
+#define GATE_DEFER_ACTIVE 0
 #endif
 
 // 继承 MC2TransposeContext：流水通过基类指针（MC2TransposeContext*）使用转置上下文，
@@ -88,7 +121,7 @@ protected:
     static constexpr uint32_t MULTIPLE_AIV_TO_AIC = 2;
     static constexpr uint32_t TWO_FACTOR = 2;
     static constexpr uint32_t AIV_TO_AIC_RATIO = 2;
-    // 一批处理的行数；fp32 数据/gate 展开缓冲各 ROWS_PER_MUL * 256 * 4B = 16KB
+    // 一批处理的行数；fp32 数据缓冲 ROWS_PER_MUL * 256 * 4B = 16KB
     static constexpr uint32_t ROWS_PER_MUL = 16;
     // 一个 32B block 内的 fp32 元素数，也是 Brcb 的单 repeat 输出 block 数
     static constexpr uint32_t FP32_PER_BLOCK = 8;
@@ -96,19 +129,29 @@ protected:
     static constexpr uint32_t FAST_HEAD_DIM = 128;
     // 快速路径每条 Mul 的 repeat 数：一个 head 的 headDim 个 fp32 元素 = headDim / 64 个 repeat（每个 repeat 处理 64 个 fp32 = 2 个 block）
     static constexpr uint32_t FAST_MUL_REPEATS = FAST_HEAD_DIM / (FP32_PER_BLOCK * FP32_PER_BLOCK);
+    // 数据队列深度：延迟排空时 3（计算 1 块 + 搬入在途 2 块），否则 2（v2 双缓冲）
+    static constexpr uint32_t IN_QUEUE_DEPTH = GATE_DEFER_ACTIVE ? 3 : 2;
     static __aicore__ inline uint32_t Align32(uint32_t x) { return (x + 31) / 32 * 32; }
+    // gateUb 一个槽的元素数（64 行 × 32B）
+    static __aicore__ inline uint32_t GateUbSlotEls() {
+        return Align32(MAIN_TILEM_SPLIT_SIZE * 32) / sizeof(transposeDataType);
+    }
+    // 事件号按 seq 奇偶交替（理由见文件头）；auto 由 EVENT_IDn 的实际类型决定
+    static __aicore__ inline auto GateEvtId(const uint64_t seq) { return (seq & 1UL) ? EVENT_ID4 : EVENT_ID3; }
+    static __aicore__ inline auto DrainEvtId(const uint64_t seq) { return (seq & 1UL) ? EVENT_ID7 : EVENT_ID5; }
+    static __aicore__ inline auto CopyOutEvtId(const uint64_t seq) { return (seq & 1UL) ? EVENT_ID7 : EVENT_ID6; }
 
 //成员变量定义
     MC2TransposeGateContext context_;
     GlobalTensor<transposeDataType> tranposeGm_;
     GlobalTensor<transposeDataType> ubOutGm_;
     GlobalTensor<transposeDataType> gateGm_;
-    // 数据队列深度为 2（双缓冲）：一个块在做 gate 乘法 / 搬出时，下一个块的搬入已经在进行。
-    // 每块 [64, 256] bf16 = 32KB，两块共 64KB。
-    TQue<QuePosition::VECIN, 2> vecInQueue_;
-    TBuf<QuePosition::VECCALC> gateUbBuf_;      // bf16 系数 [64, 16]（每行 32B 对齐）
-    TBuf<QuePosition::VECCALC> gateF32Buf_;     // fp32 系数 [16, 8]
-    TBuf<QuePosition::VECCALC> gateBlkBuf_;     // Brcb 输出 [16, 64] fp32
+    // 数据队列：深度见 IN_QUEUE_DEPTH。每块 [64, 256] bf16 = 32KB。
+    TQue<QuePosition::VECIN, IN_QUEUE_DEPTH> vecInQueue_;
+    TBuf<QuePosition::VECCALC> gateUbBuf_;      // bf16 系数双缓冲：2 × [64 行, 32B 对齐]（每行 headsInBlock 个有效）
+    TBuf<QuePosition::VECCALC> gateF32Buf_;     // fp32 [64][16]（块级大 Cast 输出，每行恰好 2 个 32B 块）
+    TBuf<QuePosition::VECCALC> gateF32cBuf_;    // fp32 [64][8]（块压缩 Copy 输出，每行 1 个块）
+    TBuf<QuePosition::VECCALC> gateBlkBuf_;     // Brcb 输出 [64, 64] fp32
     TBuf<QuePosition::VECCALC> gateExpBuf_;     // 展开后的 fp32 gate [16, 256]（仅通用路径使用）
     TBuf<QuePosition::VECCALC> fp32Buf_;        // fp32 数据 [16, 256]
     TPipe *tPipe_;
@@ -214,16 +257,27 @@ protected:
         }
     }
 
-    // 对 UB 内 bf16 数据块 [blockCount, blockLen] 逐行乘 gate，结果原位写回。
-    // gate 行 = token 下标，列 = rankIdx*headsPerRank + (列块内列号 / headDim)。
-    // 要求 blockLen 是 headDim 的整数倍，headDim 是 32B（8 个 fp32）的整数倍，headsInBlock <= 8。
-    __aicore__ inline void ApplyGateInUb(LocalTensor<transposeDataType> & vecInBuf, const uint32_t & blockCount,
-                            const uint32_t & blockLen, const uint64_t & gateGmBase) {
-        const uint32_t headDim = context_.headDim;
-        const uint32_t headsInBlock = blockLen / headDim;
+    // 本块的 gate 系数在 GM 上的起点：行 = 本 tile 全局起始行 + 块内行偏移，列 = rankIdx*headsPerRank + 列块内 head 偏移
+    __aicore__ inline uint64_t GateGmBaseOf(const uint64_t & curTileMCntIdx, const uint64_t & curInnerAxisCntIdx,
+                            const uint64_t & rankIdx) const {
+        const uint32_t headStart = static_cast<uint32_t>(curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE / context_.headDim);
+        const uint64_t gateRowStride = static_cast<uint64_t>(context_.rankCnt) * context_.headsPerRank;
+        return (tileRowBase_ + curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE) * gateRowStride +
+               rankIdx * context_.headsPerRank + headStart;
+    }
+
+    // 发射一个块的 gate 系数搬运（只发 MTE2、不等待），写入 gateUb 双缓冲的 (seq & 1) 槽，
+    // 并在 MTE2 管线内紧跟搬运置一个 MTE2_V 标记（两个 ID 按 seq 奇偶交替，见文件头）。
+    // 使用点（ApplyGateInUb）在两个迭代之后，等待时搬运必然早已完成。
+    __aicore__ inline void IssueGateLoad(const uint64_t & seq, const uint64_t & curTileMCntIdx,
+                            const uint64_t & curInnerAxisCntIdx, const uint64_t & rankIdx) {
+        const uint32_t blockCount = (curTileMCntIdx == (tileMSplitCnt_ - 1)) ? (tailSplitTileM_) :
+                                    (MAIN_TILEM_SPLIT_SIZE);
+        const uint32_t blockLen = (curInnerAxisCntIdx == (innerAxisSplitCnt_ - 1)) ? (tailSplitInnerAxis_) :
+                                  (MAIN_INNER_AXIS_SPLIT_SIZE);
+        const uint32_t headsInBlock = blockLen / context_.headDim;
         const uint64_t gateRowStride = static_cast<uint64_t>(context_.rankCnt) * context_.headsPerRank;
 
-        // 1) gate 系数搬进 UB：blockCount 行，每行 headsInBlock 个，行间补齐到 32B
         LocalTensor<transposeDataType> gateUb = gateUbBuf_.Get<transposeDataType>();
         DataCopyExtParams gateLoadParams;
         gateLoadParams.blockCount = static_cast<uint16_t>(blockCount);
@@ -232,37 +286,106 @@ protected:
         gateLoadParams.dstStride = static_cast<int64_t>(0);
         transposeDataType gatePadValue = static_cast<transposeDataType>(0);
         DataCopyPadExtParams<transposeDataType> gatePadParams{true, 0, 0, gatePadValue};
-        DataCopyPad<transposeDataType>(gateUb, gateGm_[gateGmBase], gateLoadParams, gatePadParams);
-        // 手工同步使用 EVENT_ID7：vecInQueue_（TQue）内部占用靠前的 MTE2_V 事件号，避免与队列事件冲突
+        DataCopyPad<transposeDataType>(gateUb[(seq & 1UL) * GateUbSlotEls()],
+                                       gateGm_[GateGmBaseOf(curTileMCntIdx, curInnerAxisCntIdx, rankIdx)],
+                                       gateLoadParams, gatePadParams);
+        SetFlag<HardEvent::MTE2_V>(GateEvtId(seq));
+    }
+
+    // 块级 gate 预备（v3，替代 v2 每批的 Duplicate + rows 条小 Cast + Brcb）：
+    //   1) 一条大 Cast 把 [rows, 16] 的 bf16 系数（每行 32B 对齐、无效槽位为 0）转成 fp32，
+    //      每行 16 个 fp32 恰好 2 个 32B 块，第 r 行的 ≤8 个有效系数落在第 2r 块（其余为 0）；
+    //   2) 一条 Copy（mask = 8，rep = rows）把第 2r 块压缩到第 r 块：srcRepStride = 2、dstRepStride = 1
+    //      均非零，不涉及设备上实测有问题的零步长；
+    //   3) 一条 Brcb（reps = rows）把每行 ≤8 个系数各自广播成 1 个块，得到与 v2 完全一致的
+    //      gateBlk 布局（[row][8 blocks]，第 h 块是该行第 h 个系数重复 8 次）。
+    // 此后各批（含快速路径与通用路径）按“块内绝对行号”索引 gateBlk。
+    __aicore__ inline void PrepareGateBlk(const LocalTensor<transposeDataType> & gateUbSlot, const uint32_t & rows) {
+        LocalTensor<float> gateF32 = gateF32Buf_.Get<float>();
+        LocalTensor<float> gateF32c = gateF32cBuf_.Get<float>();
+        LocalTensor<float> gateBlk = gateBlkBuf_.Get<float>();
+        const uint32_t gateUbRowEl = 32 / sizeof(transposeDataType);   // gateUb 每行的元素数（32B 对齐）
+        Cast(gateF32, gateUbSlot, RoundMode::CAST_NONE, rows * gateUbRowEl);
+        PipeBarrier<PIPE_V>();
+        // 第 r 行的系数在 gateF32 的第 2r 块（另一半是该行的补零），压缩到 gateF32c 的第 r 块
+        Copy<float, true>(gateF32c[0], gateF32[0], FP32_PER_BLOCK, static_cast<uint8_t>(rows), {1, 1, 1, 2});
+        PipeBarrier<PIPE_V>();
+        Brcb(gateBlk[0], gateF32c[0], static_cast<uint8_t>(rows), {1, FP32_PER_BLOCK});
+        PipeBarrier<PIPE_V>();
+    }
+
+    // 对 UB 内 bf16 数据块 [blockCount, blockLen] 逐行乘 gate，结果原位写回。
+    // gate 行 = token 下标，列 = rankIdx*headsPerRank + (列块内列号 / headDim)。
+    // 要求 blockLen 是 headDim 的整数倍，headDim 是 32B（8 个 fp32）的整数倍，headsInBlock <= 8。
+    // seq 仅用于延迟排空路径下的 gate 槽位 / 事件号奇偶；gateGmBase 由调用方按本块行列索引算好传入，
+    // 供非预取路径（v2 回退）就地搬运 gate 使用，地址计算与延迟排空路径的 IssueGateLoad 完全一致。
+    __aicore__ inline void ApplyGateInUb(LocalTensor<transposeDataType> & vecInBuf, const uint32_t & blockCount,
+                            const uint32_t & blockLen, const uint64_t & seq, const uint64_t & gateGmBase) {
+        const uint32_t headDim = context_.headDim;
+        const uint32_t headsInBlock = blockLen / headDim;
+
+        LocalTensor<transposeDataType> gateUb = gateUbBuf_.Get<transposeDataType>();
+#if GATE_DEFER_ACTIVE
+        // 预取的 gate 搬运在两个迭代之前已发射（IssueCopyIn 内先数据后 gate），这里只等对应槽的标记。
+        // 搬运在 MTE2 队列里位于数据搬运之后、且早于两个迭代的计算，等待几乎必然零成本。
+        LocalTensor<transposeDataType> gateUbSlot = gateUb[(seq & 1UL) * GateUbSlotEls()];
+        WaitFlag<HardEvent::MTE2_V>(GateEvtId(seq));
+        (void)gateGmBase;   // 预取路径的 gate 地址在 IssueGateLoad 内按同一公式计算，此处不再使用
+#else
+        // v2 行为：计算到点才搬 gate 并立即等待（手工同步用 EVENT_ID7，避开 TQue 的事件号）
+        LocalTensor<transposeDataType> gateUbSlot = gateUb[0];
+        (void)seq;   // 槽位固定 0、事件号固定，seq 仅在延迟排空路径使用
+        const uint64_t gateRowStride = static_cast<uint64_t>(context_.rankCnt) * context_.headsPerRank;
+        DataCopyExtParams gateLoadParams;
+        gateLoadParams.blockCount = static_cast<uint16_t>(blockCount);
+        gateLoadParams.blockLen = static_cast<uint32_t>(headsInBlock * sizeof(transposeDataType));
+        gateLoadParams.srcStride = static_cast<int64_t>((gateRowStride - headsInBlock) * sizeof(transposeDataType));
+        gateLoadParams.dstStride = static_cast<int64_t>(0);
+        transposeDataType gatePadValue = static_cast<transposeDataType>(0);
+        DataCopyPadExtParams<transposeDataType> gatePadParams{true, 0, 0, gatePadValue};
+        DataCopyPad<transposeDataType>(gateUbSlot, gateGm_[gateGmBase], gateLoadParams, gatePadParams);
         SetFlag<HardEvent::MTE2_V>(EVENT_ID7);
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID7);
+#endif
 
-        LocalTensor<float> gateF32 = gateF32Buf_.Get<float>();
         LocalTensor<float> gateBlk = gateBlkBuf_.Get<float>();
         LocalTensor<float> gateExp = gateExpBuf_.Get<float>();
         LocalTensor<float> dataF32 = fp32Buf_.Get<float>();
 
-        // 2) 按 ROWS_PER_MUL 行分批：Cast -> Brcb -> Copy 展开 -> Cast(data) -> Mul -> Cast 回
+#if GATE_OPT_BLOCK_GATE_PREP
+        // 块级 gate 预备一次覆盖整个块，之后各批按块内绝对行号索引 gateBlk
+        PrepareGateBlk(gateUbSlot, blockCount);
+#else
+        // v2 每批 gate 预备使用的系数 fp32 缓冲与行距（块级预备时由 PrepareGateBlk 内部使用）
+        LocalTensor<float> gateF32 = gateF32Buf_.Get<float>();
         const uint32_t gateUbRowEl = 32 / sizeof(transposeDataType);   // gateUb 每行的元素数（32B 对齐）
+#endif
+        // 按 ROWS_PER_MUL 行分批：Cast -> (gate 预备) -> Mul -> Cast 回
         for (uint32_t row0 = 0; row0 < blockCount; row0 += ROWS_PER_MUL) {
             const uint32_t rows = (row0 + ROWS_PER_MUL <= blockCount) ? ROWS_PER_MUL : (blockCount - row0);
-            // 2a) bf16 系数 -> fp32，每行 headsInBlock 个放到 gateF32 行首，其余保持 0
+#if !GATE_OPT_BLOCK_GATE_PREP
+            // 2a) v2 每批 gate 预备：bf16 系数 -> fp32，每行 headsInBlock 个放到 gateF32 行首，其余保持 0
             Duplicate(gateF32, 0.0f, ROWS_PER_MUL * FP32_PER_BLOCK);
             PipeBarrier<PIPE_V>();
             for (uint32_t r = 0; r < rows; r++) {
-                Cast(gateF32[r * FP32_PER_BLOCK], gateUb[(row0 + r) * gateUbRowEl], RoundMode::CAST_NONE, headsInBlock);
+                Cast(gateF32[r * FP32_PER_BLOCK], gateUbSlot[(row0 + r) * gateUbRowEl], RoundMode::CAST_NONE, headsInBlock);
             }
             PipeBarrier<PIPE_V>();
             // 2b) 一条 Brcb：第 r 个 repeat 读 gateF32 的第 r 个 block，写出 8 个 block（第 h 个全是该行第 h 个系数）
             Brcb(gateBlk[0], gateF32[0], static_cast<uint8_t>(rows), {1, FP32_PER_BLOCK});
             PipeBarrier<PIPE_V>();
+#endif
             // 2c) 快速路径（headDim == 128）不展开 gate：直接 Cast(data) -> 逐 head Mul -> Cast 回。
             //     gateBlk 中每个 head 的系数已铺满 1 个 block，Mul 用 src1BlkStride = 0 / src1RepStride = 0 重复读它。
             if (fastPath_) {
                 const uint32_t n = rows * blockLen;
                 Cast(dataF32, vecInBuf[row0 * blockLen], RoundMode::CAST_NONE, n);
                 PipeBarrier<PIPE_V>();
+#if GATE_OPT_BLOCK_GATE_PREP
+                ApplyGateFast(dataF32, gateBlk[row0 * FP32_PER_BLOCK * FP32_PER_BLOCK], rows, blockLen);
+#else
                 ApplyGateFast(dataF32, gateBlk, rows, blockLen);
+#endif
                 PipeBarrier<PIPE_V>();
                 Cast(vecInBuf[row0 * blockLen], dataF32, RoundMode::CAST_RINT, n);
                 PipeBarrier<PIPE_V>();
@@ -282,8 +405,14 @@ protected:
             const uint16_t dstRepStride = 1;
             for (uint32_t r = 0; r < rows; r++) {
                 for (uint32_t h = 0; h < headsInBlock; h++) {
+                    // 块级预备时 gateBlk 覆盖整块，用块内绝对行号；v2 每批预备时用批内行号
+#if GATE_OPT_BLOCK_GATE_PREP
+                    const uint32_t gateBlkRow = row0 + r;
+#else
+                    const uint32_t gateBlkRow = r;
+#endif
                     Copy<float, true>(gateExp[r * blockLen + h * headDim],
-                        gateBlk[r * FP32_PER_BLOCK * FP32_PER_BLOCK + h * FP32_PER_BLOCK],
+                        gateBlk[gateBlkRow * FP32_PER_BLOCK * FP32_PER_BLOCK + h * FP32_PER_BLOCK],
                         mask, rep, {dstBlkStride, srcBlkStride, dstRepStride, srcRepStride});
                 }
             }
@@ -299,32 +428,42 @@ protected:
         }
     }
 
-    // 计算并搬出一个已经 DeQue 的数据块：乘 gate -> （V -> MTE3 同步）-> 搬出 -> 释放缓冲。
+    // 计算并发射一个已 DeQue 数据块的搬出：乘 gate -> （V -> MTE3 同步）-> 发射搬出。
     // 数据块被向量指令修改过，搬出（MTE3）必须等向量计算（V）完成；VECIN 队列只提供 MTE2->V（DeQue）
-    // 和 V->MTE2（FreeTensor）两种同步，V->MTE3 需要手工设置。EVENT_ID7 不被 TQue 占用（TQue 从 0 开始
-    // 分配事件号，深度为 2 的队列最多用到 1）。
+    // 和 V->MTE2（FreeTensor）两种同步，V->MTE3 需要手工设置。
+    // 延迟排空（v3）：搬出发射后只在 MTE3 管线内紧跟 CopyOut 留一个排空标记（MTE3_V 置位），
+    // 等待与缓冲释放由主循环在下一个块之后完成，MTE3 排空不再出现在关键路径上；
+    // v2（非延迟）：本函数内等待排空并立即释放（排空时间暴露在关键路径上）。
     __aicore__ inline void ComputeAndCopyOut(LocalTensor<transposeDataType> & vecInBuf, const uint64_t & dstGmOffset,
-                            const uint64_t & curTileMCntIdx, const uint64_t & curInnerAxisCntIdx, const uint64_t & rankIdx) {
+                            const uint64_t & curTileMCntIdx, const uint64_t & curInnerAxisCntIdx, const uint64_t & rankIdx,
+                            const uint64_t & seq) {
         uint32_t blockCount = (curTileMCntIdx == (tileMSplitCnt_ - 1)) ? (tailSplitTileM_) : (MAIN_TILEM_SPLIT_SIZE);
         uint32_t blockLen = (curInnerAxisCntIdx == (innerAxisSplitCnt_ - 1)) ? (tailSplitInnerAxis_) : (MAIN_INNER_AXIS_SPLIT_SIZE);
-        const uint32_t headStart = static_cast<uint32_t>(curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE / context_.headDim);
-        const uint64_t gateRowStride = static_cast<uint64_t>(context_.rankCnt) * context_.headsPerRank;
-        // 行号 = 本 tile 的全局起始行 + 块内行偏移
-        const uint64_t gateGmBase = (tileRowBase_ + curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE) * gateRowStride +
-                                        rankIdx * context_.headsPerRank + headStart;
-        ApplyGateInUb(vecInBuf, blockCount, blockLen, gateGmBase);
+        const uint64_t gateGmBase = GateGmBaseOf(curTileMCntIdx, curInnerAxisCntIdx, rankIdx);
+        ApplyGateInUb(vecInBuf, blockCount, blockLen, seq, gateGmBase);
 
         // 搬出（MTE3）读的是被向量指令改写过的数据，必须等向量计算（V）完成。VECIN 队列只提供
         // MTE2->V（DeQue）和 V->MTE2（FreeTensor）两种同步，V->MTE3 需要手工设置。
+#if GATE_DEFER_ACTIVE
+        SetFlag<HardEvent::V_MTE3>(CopyOutEvtId(seq));
+        WaitFlag<HardEvent::V_MTE3>(CopyOutEvtId(seq));
+#else
         SetFlag<HardEvent::V_MTE3>(EVENT_ID6);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID6);
+        (void)seq;   // 事件号固定 6，seq 仅在延迟排空路径使用
+#endif
         CopyOutToGm(vecInBuf, dstGmOffset, curTileMCntIdx, curInnerAxisCntIdx);
+#if GATE_DEFER_ACTIVE
+        // 排空标记进入 MTE3 管线，紧跟本块 CopyOut；主循环在下一个块之后等待它（见 Process）
+        SetFlag<HardEvent::MTE3_V>(DrainEvtId(seq));
+#else
         // 缓冲要等搬出（MTE3）读完才能被下一次搬入（MTE2）复用。FreeTensor 释放缓冲时打的是 V->MTE2 标记，
         // 该标记在向量流水里按序执行，所以这里先让向量流水等 MTE3 读完：之后 FreeTensor 打的 V->MTE2 标记
         // 一定晚于 MTE3 搬出完成，下一次搬入（MTE2）等这个标记时搬出必然已经结束。
         SetFlag<HardEvent::MTE3_V>(EVENT_ID6);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID6);
         vecInQueue_.FreeTensor(vecInBuf);
+#endif
     }
 
     // 按序列号搬入一个块（只发 MTE2 搬运，不等待），供预取流水使用
@@ -368,13 +507,22 @@ __aicore__ inline void MC2VecTransposeGate<transposeDataType>::Init(GM_ADDR tran
                 (MAIN_INNER_AXIS_SPLIT_SIZE % context_.headDim == 0) &&
                 (MAIN_INNER_AXIS_SPLIT_SIZE / context_.headDim <= FP32_PER_BLOCK) && (context_.headDim % 64 == 0);
 
-    // 数据块 [64, 256] bf16 = 32KB。队列深度 2（双缓冲）：一个块在计算 / 搬出时，下一个块的搬入已经在进行。
-    tPipe_->InitBuffer(vecInQueue_, 2, Align32(MAIN_TILEM_SPLIT_SIZE * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(transposeDataType)));
+    // 数据块 [64, 256] bf16 = 32KB。队列深度见 IN_QUEUE_DEPTH：延迟排空为 3（计算 1 块 + 搬入在途 2 块，
+    // 缓冲在途占用恰好 3 块），否则为 v2 的 2（双缓冲）。
+    tPipe_->InitBuffer(vecInQueue_, IN_QUEUE_DEPTH, Align32(MAIN_TILEM_SPLIT_SIZE * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(transposeDataType)));
     {
-        tPipe_->InitBuffer(gateUbBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * 32));
-        tPipe_->InitBuffer(gateF32Buf_, Align32(ROWS_PER_MUL * FP32_PER_BLOCK * sizeof(float)));
-        tPipe_->InitBuffer(gateBlkBuf_, Align32(ROWS_PER_MUL * FP32_PER_BLOCK * FP32_PER_BLOCK * sizeof(float)));
-        tPipe_->InitBuffer(gateExpBuf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
+        // gate 系数双缓冲（预取路径按 seq 奇偶交替使用；每槽 64 行 × 32B）
+        tPipe_->InitBuffer(gateUbBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * 32) * 2);
+        // 块级大 Cast 输出 [64][16] fp32（每行恰好 2 个 32B 块）；v2 的每批预备只用前 [16][8]
+        tPipe_->InitBuffer(gateF32Buf_, Align32(MAIN_TILEM_SPLIT_SIZE * (32 / sizeof(transposeDataType)) * sizeof(float)));
+        // 块压缩 Copy 输出 [64][8] fp32
+        tPipe_->InitBuffer(gateF32cBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * FP32_PER_BLOCK * sizeof(float)));
+        // Brcb 输出 [64][64] fp32（覆盖整块；v2 的每批预备只用 [16][64]）
+        tPipe_->InitBuffer(gateBlkBuf_, Align32(MAIN_TILEM_SPLIT_SIZE * FP32_PER_BLOCK * FP32_PER_BLOCK * sizeof(float)));
+        // 展开缓冲仅通用路径使用，快速路径不占这块 UB
+        if (!fastPath_) {
+            tPipe_->InitBuffer(gateExpBuf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
+        }
         tPipe_->InitBuffer(fp32Buf_, Align32(ROWS_PER_MUL * MAIN_INNER_AXIS_SPLIT_SIZE * sizeof(float)));
     }
 }
@@ -391,28 +539,28 @@ __aicore__ inline void MC2VecTransposeGate<transposeDataType>::Process()
     }
 
     // 本核要处理的块按 (rankIdx, blockIdx) 的顺序排成一个序列：共 rankCnt * calBlockRound_ 个。
-    // 预取流水（方向 3）：循环开始前搬入第 0 块；每次迭代先发出第 i+1 块的数据搬入（MTE2），再计算并搬出
+    // 预取流水（方向 3）：循环开始前搬入第 0、1 块；每次迭代先发出第 i+1 块的数据搬入（MTE2），再计算并搬出
     // 第 i 块。这样第 i 块的向量计算与第 i+1 块的搬入在时间上重叠，而不是“搬入 -> 等待 -> 计算 -> 等待”。
     // 数据队列深度为 2，正好容纳“正在计算的一块 + 正在搬入的一块”。
     // gate 系数缓冲（gateUb / gateF32 / gateBlk / gateExp）是单份的，所以 gate 只在轮到某个块计算时才搬入
     // （ApplyGateInUb 开头），此时上一个块的向量计算已经全部完成；预取只搬“数据”，不会碰 gate 缓冲。
     const uint64_t totalBlocks = static_cast<uint64_t>(context_.rankCnt) * calBlockRound_;
-#if GATE_OPT_DBUFFER
+#if GATE_DEFER_ACTIVE
+    // v3 流水（深度 3 + 迭代末尾发射 + 延迟一块排空）：
+    //   iter(seq): DeQue(seq)（等 MTE2(seq)，两个迭代前发射）-> 向量计算 + 发射 CopyOut(seq) 与排空标记(seq)
+    //              -> 等排空标记(seq-1)（MTE3(seq-1) 在 iter(seq) 的计算期间排空，此等待近乎零成本）
+    //              -> FreeTensor(seq-1) -> 发射 CopyIn(seq+2)（Alloc 恰好复用刚释放的缓冲）。
+    //   缓冲在途占用：搬入中 seq+1 / seq+2 + 计算中 seq，恰好 3 块；MTE2 预取距离与 v2 相同
+    //   （MTE2(seq+2) 与 iter(seq+1) 的计算重叠），MTE3 排空不再出现在关键路径上。
     if (totalBlocks > 0) {
         IssueCopyIn(0);
     }
-#endif
+    if (totalBlocks > 1) {
+        IssueCopyIn(1);
+    }
+    // 持有“已发射搬出、尚未排空释放”的块（延迟排空路径下 FreeTensor 由主循环在下一迭代完成）
+    LocalTensor<transposeDataType> holdBuf[IN_QUEUE_DEPTH];
     for (uint64_t seq = 0; seq < totalBlocks; seq++) {
-#if GATE_OPT_DBUFFER
-        // 先发出下一块的数据搬入（MTE2），它与当前块的向量计算并行
-        const uint64_t next = seq + 1;
-        if (next < totalBlocks) {
-            IssueCopyIn(next);
-        }
-#else
-        // 不预取：本块搬入后才计算（搬入与计算串行，用于分离实验）
-        IssueCopyIn(seq);
-#endif
         const uint64_t rankIdx = seq / calBlockRound_;
         const uint64_t blockIdx = seq % calBlockRound_;
         uint64_t curblockIdxInTotal = blockIdx * usedCoreNum_ + GetBlockIdx();
@@ -422,8 +570,60 @@ __aicore__ inline void MC2VecTransposeGate<transposeDataType>::Process()
             (curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE * context_.innerOffsetOut) +
             (curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE);
         LocalTensor<transposeDataType> vecInBuf = vecInQueue_.template DeQue<transposeDataType>();
-        ComputeAndCopyOut(vecInBuf, dstGmOffsetFinal, curTileMCntIdx, curInnerAxisCntIdx, rankIdx);
+        ComputeAndCopyOut(vecInBuf, dstGmOffsetFinal, curTileMCntIdx, curInnerAxisCntIdx, rankIdx, seq);
+        if (seq > 0) {
+            // 等 seq-1 的排空标记并释放其缓冲：MTE3(seq-1) 在 iter(seq) 开始于其上一次发射，
+            // 已有整整一个迭代的向量计算时间完成，此等待近乎零成本
+            WaitFlag<HardEvent::MTE3_V>(DrainEvtId(seq - 1));
+            vecInQueue_.FreeTensor(holdBuf[(seq - 1) % IN_QUEUE_DEPTH]);
+        }
+        holdBuf[seq % IN_QUEUE_DEPTH] = vecInBuf;
+        if (seq + 2 < totalBlocks) {
+            IssueCopyIn(seq + 2);
+        }
     }
+    // 收尾：最后一块也要等排空并释放，Destroy 的 FreeAllEvent 才能干净退出
+    if (totalBlocks > 0) {
+        WaitFlag<HardEvent::MTE3_V>(DrainEvtId(totalBlocks - 1));
+        vecInQueue_.FreeTensor(holdBuf[(totalBlocks - 1) % IN_QUEUE_DEPTH]);
+    }
+#elif GATE_OPT_DBUFFER
+    // v2 预取流水（方向 2）：循环开始前搬入第 0 块；每次迭代先发出第 i+1 块的搬入（MTE2），再计算并搬出第 i 块
+    if (totalBlocks > 0) {
+        IssueCopyIn(0);
+    }
+    for (uint64_t seq = 0; seq < totalBlocks; seq++) {
+        const uint64_t next = seq + 1;
+        if (next < totalBlocks) {
+            IssueCopyIn(next);
+        }
+        const uint64_t rankIdx = seq / calBlockRound_;
+        const uint64_t blockIdx = seq % calBlockRound_;
+        uint64_t curblockIdxInTotal = blockIdx * usedCoreNum_ + GetBlockIdx();
+        uint64_t curInnerAxisCntIdx = curblockIdxInTotal % innerAxisSplitCnt_;
+        uint64_t curTileMCntIdx = curblockIdxInTotal / innerAxisSplitCnt_;
+        uint64_t dstGmOffsetFinal = rankIdx * context_.nextDstBlockOffset +
+            (curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE * context_.innerOffsetOut) +
+            (curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE);
+        LocalTensor<transposeDataType> vecInBuf = vecInQueue_.template DeQue<transposeDataType>();
+        ComputeAndCopyOut(vecInBuf, dstGmOffsetFinal, curTileMCntIdx, curInnerAxisCntIdx, rankIdx, seq);
+    }
+#else
+    // 不预取：本块搬入后才计算（搬入与计算串行，用于分离实验）
+    for (uint64_t seq = 0; seq < totalBlocks; seq++) {
+        IssueCopyIn(seq);
+        const uint64_t rankIdx = seq / calBlockRound_;
+        const uint64_t blockIdx = seq % calBlockRound_;
+        uint64_t curblockIdxInTotal = blockIdx * usedCoreNum_ + GetBlockIdx();
+        uint64_t curInnerAxisCntIdx = curblockIdxInTotal % innerAxisSplitCnt_;
+        uint64_t curTileMCntIdx = curblockIdxInTotal / innerAxisSplitCnt_;
+        uint64_t dstGmOffsetFinal = rankIdx * context_.nextDstBlockOffset +
+            (curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE * context_.innerOffsetOut) +
+            (curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE);
+        LocalTensor<transposeDataType> vecInBuf = vecInQueue_.template DeQue<transposeDataType>();
+        ComputeAndCopyOut(vecInBuf, dstGmOffsetFinal, curTileMCntIdx, curInnerAxisCntIdx, rankIdx, seq);
+    }
+#endif
 }
 
 // 按序列号搬入一个块（只发 MTE2，不等待）
@@ -439,6 +639,15 @@ __aicore__ inline void MC2VecTransposeGate<transposeDataType>::IssueCopyIn(const
         (curTileMCntIdx * MAIN_TILEM_SPLIT_SIZE * context_.innerOffsetIn +
          curInnerAxisCntIdx * MAIN_INNER_AXIS_SPLIT_SIZE);
     CopyInToUB(srcGmOffsetFinal, curTileMCntIdx, curInnerAxisCntIdx);
+#if GATE_DEFER_ACTIVE
+    // gate 系数预取在数据搬运之后发射。写入的槽 (seq & 1) 正被本块的向量计算读取（同奇偶），
+    // 必须等 V 管线排空到此处（即本块 gate 读完毕）才能覆盖：SetFlag/WaitFlag<V_MTE2> 构成
+    // “V 已读完 -> MTE2 才能写”的保护（Wait 挂在 MTE2 管线上，数据搬运已在它之前入队，不受影响）。
+    // 该保护的置位语义单调（任何晚于本次 Set 的置位都意味着本块已读完），单个 ID 即可。
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID5);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID5);
+    IssueGateLoad(seq, curTileMCntIdx, curInnerAxisCntIdx, rankIdx);
+#endif
 }
 
 template <typename transposeDataType>
