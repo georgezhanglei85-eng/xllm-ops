@@ -271,6 +271,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "rec_constrained_top_k"
         "laser_attention"
         "qkv_projection_rmsnorm_rope_gate"
+        "qkv_projection_rmsnorm_rope_gate_alltoall"
         "layer_norm_fwd"
         "sigmoid_mul"
     )
